@@ -1,0 +1,1919 @@
+#!/usr/bin/python3
+"""sway-launcher - a terminal app launcher with chafa-rendered icons.
+
+Lists installed .desktop applications, shows the selected app's icon rasterized
+into unicode blocks by chafa, and launches on Enter in a detached way.
+
+Keys:  arrows move          PgUp/PgDn jump      type to filter
+       Tab list/grid view   Enter launch        Ctrl-C quits
+       Ctrl-N new section   Ctrl-X hide/unhide  Ctrl-G reorder
+                            (arrows place, Enter drops)
+       Esc clears filter, leaves the hidden folder, then quits
+
+Typing also searches the hidden bucket: hidden matches show up tagged
+"· hidden" and rank after visible apps on equal score.
+
+Named sections sit at the top, in creation order; everything uncategorised
+collects under a final "miscellaneous" section, then the "hidden" folder.
+Grab any app and arrow it under a section (dropping on a header puts it first).
+Preferences (view mode, layout, sections, hidden apps) live in
+~/.config/sway-launcher/config.json
+"""
+
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+import unicodedata
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+VERSION = "1.7"
+
+ESC = "\x1b"
+RESET = ESC + "[0m"
+DIM = ESC + "[2m"
+BOLD = ESC + "[1m"
+REV = ESC + "[7m"
+ACCENT = ESC + "[36m"
+ACCENT2 = ESC + "[35m"
+WARN = ESC + "[33m"
+SEL_BG = ""
+SEL_FG = ""
+
+CACHE_VERSION = "v2"
+
+
+# --------------------------------------------------------------------------
+# cache helpers
+# --------------------------------------------------------------------------
+
+def cache_dir() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    d = base / "sway-launcher"
+    (d / "icons").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def history_path() -> Path:
+    return cache_dir() / "history.json"
+
+
+def load_history() -> dict:
+    try:
+        return json.loads(history_path().read_text())
+    except Exception:
+        return {}
+
+
+def save_history(hist: dict) -> None:
+    try:
+        history_path().write_text(json.dumps(hist, indent=1))
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# preferences (view mode, manual order, hidden apps)
+# --------------------------------------------------------------------------
+
+def config_dir() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    d = base / "sway-launcher"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def legacy_state_path() -> Path:
+    return cache_dir() / "state.json"
+
+
+def load_prefs() -> dict:
+    prefs = {"mode": "list", "order": [], "hidden": [], "sections": {}}
+    raw = {}
+    try:
+        raw = json.loads(config_path().read_text())
+    except Exception:
+        # one-time migration from the old cache-only state file
+        try:
+            raw = json.loads(legacy_state_path().read_text())
+        except Exception:
+            raw = {}
+    if not isinstance(raw, dict):
+        return prefs
+    if raw.get("mode") in ("list", "grid"):
+        prefs["mode"] = raw["mode"]
+    for key in ("order", "hidden"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            seen, out = set(), []
+            for item in val:
+                if isinstance(item, str) and item not in seen:
+                    seen.add(item)
+                    out.append(item)
+            prefs[key] = out
+    secs = raw.get("sections")
+    if isinstance(secs, dict):
+        prefs["sections"] = {str(k): str(v) for k, v in secs.items()
+                             if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    return prefs
+
+
+def save_prefs(prefs: dict) -> None:
+    try:
+        config_path().write_text(json.dumps({
+            "mode": prefs.get("mode", "list"),
+            "order": prefs.get("order", []),
+            "hidden": prefs.get("hidden", []),
+            "sections": prefs.get("sections", {}),
+        }, indent=1))
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# theme: reuse the sway client colours
+# --------------------------------------------------------------------------
+
+def sway_config_files(path: str, depth: int = 0) -> list:
+    """The sway config plus everything it includes (one include level deep)."""
+    out = [path]
+    if depth > 2:
+        return out
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line.startswith("include "):
+                    continue
+                pat = os.path.expanduser(line.split(None, 1)[1].strip())
+                if not os.path.isabs(pat):
+                    pat = os.path.join(os.path.dirname(path), pat)
+                for inc in sorted(glob.glob(pat)):
+                    out.extend(sway_config_files(inc, depth + 1))
+    except OSError:
+        pass
+    return out
+
+
+def sway_client_colors() -> dict:
+    colors = {}
+    cfg = os.path.join(os.environ.get("XDG_CONFIG_HOME",
+                                      os.path.expanduser("~/.config")),
+                       "sway", "config")
+    for path in sway_config_files(cfg):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split()
+                    if parts and parts[0].startswith("client.") and len(parts) >= 4:
+                        colors[parts[0]] = parts[1:]
+        except OSError:
+            pass
+    return colors
+
+
+def hex_rgb(value: str):
+    v = value.lstrip("#")
+    if len(v) == 3:
+        v = "".join(c * 2 for c in v)
+    if len(v) != 6:
+        return None
+    try:
+        return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return None
+
+
+def xterm256(r: int, g: int, b: int) -> int:
+    if abs(r - g) < 10 and abs(g - b) < 10:      # grey ramp
+        if r < 8:
+            return 16
+        if r > 248:
+            return 231
+        return 232 + round((r - 8) / 247 * 24)
+    q = lambda v: max(0, min(5, round(v / 255 * 5)))
+    return 16 + 36 * q(r) + 6 * q(g) + q(b)
+
+
+def fg_seq(value: str) -> str:
+    rgb = hex_rgb(value)
+    if rgb is None:
+        return ""
+    if color_mode() == "truecolor":
+        return f"{ESC}[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+    return f"{ESC}[38;5;{xterm256(*rgb)}m"
+
+
+def bg_seq(value: str) -> str:
+    rgb = hex_rgb(value)
+    if rgb is None:
+        return ""
+    if color_mode() == "truecolor":
+        return f"{ESC}[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+    return f"{ESC}[48;5;{xterm256(*rgb)}m"
+
+
+def apply_theme() -> None:
+    """Accent = focused border, highlight = focused bg/text, like sway."""
+    global ACCENT, ACCENT2, REV, SEL_BG, SEL_FG
+    colors = sway_client_colors()
+    focused = colors.get("client.focused")
+    if not focused or len(focused) < 3:
+        return
+    border, bg, text = focused[0], focused[1], focused[2]
+    indicator = focused[3] if len(focused) > 3 else border
+
+    ACCENT = fg_seq(border) or ACCENT
+    ACCENT2 = fg_seq(indicator) or ACCENT2
+    SEL_BG = bg_seq(bg)
+    SEL_FG = fg_seq(text)
+    if SEL_BG and SEL_FG:
+        REV = SEL_BG + SEL_FG
+
+
+# --------------------------------------------------------------------------
+# .desktop parsing
+# --------------------------------------------------------------------------
+
+def parse_desktop(path: str) -> dict:
+    """Minimal desktop-entry parser: only the [Desktop Entry] group, first key wins."""
+    entry = {}
+    in_group = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    in_group = line == "[Desktop Entry]"
+                    continue
+                if not in_group or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                entry.setdefault(key.strip(), val.strip())
+    except OSError:
+        return {}
+    return entry
+
+
+def truthy(v) -> bool:
+    return (v or "").strip().lower() in ("1", "true", "yes")
+
+
+def locale_variants(base: str) -> list:
+    loc = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES")
+           or os.environ.get("LANG") or "").split(".")[0].split("@")[0]
+    keys = []
+    if loc and loc != "C":
+        keys.append(f"{base}[{loc}]")
+        if "_" in loc:
+            keys.append(f"{base}[{loc.split('_')[0]}]")
+    keys.append(base)
+    return keys
+
+
+def localized(entry: dict, base: str) -> str:
+    for key in locale_variants(base):
+        val = entry.get(key)
+        if val:
+            return val
+    return ""
+
+
+def app_dirs() -> list:
+    home_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    raw = [os.path.join(home_data, "applications")]
+    for p in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"):
+        if p:
+            raw.append(os.path.join(p, "applications"))
+    out, seen = [], set()
+    for p in raw:
+        if os.path.isdir(p) and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+@dataclass
+class App:
+    id: str
+    path: str
+    name: str
+    comment: str
+    exec: str
+    icon: str = ""
+    terminal: bool = False
+    icon_path: str = ""
+    haystack: str = ""
+
+    @property
+    def subtitle(self) -> str:
+        return self.comment
+
+
+FOLDER_ID = "\x00hidden"
+
+
+@dataclass
+class Folder:
+    """Pseudo-entry that opens the 'hidden' bucket. Quacks like an App."""
+    count: int = 0
+    icon_path: str = ""
+    id: str = FOLDER_ID
+    name: str = "hidden"
+    comment: str = ""
+    exec: str = ""
+    icon: str = ""
+    terminal: bool = False
+    haystack: str = ""
+
+    @property
+    def label(self) -> str:
+        return f"hidden ({self.count})"
+
+    @property
+    def subtitle(self) -> str:
+        plural = "app" if self.count == 1 else "apps"
+        return f"{self.count} {plural} you hid from the grid"
+
+
+def is_folder(entry) -> bool:
+    return isinstance(entry, Folder)
+
+
+SECTION_PREFIX = "@section/"
+MISC_ID = "misc"
+MISC_NAME = "miscellaneous"
+
+
+@dataclass
+class Section:
+    """A named header rendered above the entries that follow it."""
+    id: str
+    name: str
+
+    @property
+    def label(self) -> str:
+        return self.name
+
+
+def is_section(entry) -> bool:
+    return isinstance(entry, Section)
+
+
+def section_token(sid: str) -> str:
+    return SECTION_PREFIX + sid
+
+
+def section_id(token) -> str:
+    if isinstance(token, str) and token.startswith(SECTION_PREFIX):
+        return token[len(SECTION_PREFIX):]
+    return ""
+
+
+def exec_binary(exec_line: str) -> str:
+    try:
+        parts = re.findall(r'"(?:[^"\\]|\\.)*"|\S+', exec_line)
+    except Exception:
+        return ""
+    parts = [p.strip('"') for p in parts]
+    while parts and (parts[0] in ("env", "sh", "bash", "exec") or "=" in parts[0]):
+        parts.pop(0)
+    return parts[0] if parts else ""
+
+
+def load_apps() -> list:
+    desktops = {d.lower() for d in (os.environ.get("XDG_CURRENT_DESKTOP") or "").split(":") if d}
+    apps, seen = [], set()
+
+    for d in app_dirs():
+        try:
+            files = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fn in files:
+            if not fn.endswith(".desktop"):
+                continue
+            if fn in seen:
+                continue
+            seen.add(fn)
+            path = os.path.join(d, fn)
+
+            entry = parse_desktop(path)
+            if not entry:
+                continue
+            if entry.get("Type", "Application") != "Application":
+                continue
+            if truthy(entry.get("Hidden")) or truthy(entry.get("NoDisplay")):
+                continue
+
+            only = entry.get("OnlyShowIn", "")
+            if only and not ({x.lower() for x in only.split(";") if x} & desktops):
+                continue
+            notin = entry.get("NotShowIn", "")
+            if notin and ({x.lower() for x in notin.split(";") if x} & desktops):
+                continue
+
+            tryexec = entry.get("TryExec", "").strip()
+            if tryexec:
+                found = (os.path.isfile(tryexec) and os.access(tryexec, os.X_OK)) \
+                    if "/" in tryexec else shutil.which(tryexec)
+                if not found:
+                    continue
+
+            exec_line = entry.get("Exec", "").strip()
+            if not exec_line:
+                continue
+
+            binary = exec_binary(exec_line)
+            if binary and "/" not in binary and binary not in (
+                    "sh", "bash", "env", "flatpak", "snap", "gtk-launch", "xdg-open"):
+                if not shutil.which(binary):
+                    continue
+            if binary.startswith("/") and not os.path.exists(binary):
+                continue
+
+            name = localized(entry, "Name") or fn[:-len(".desktop")]
+            generic = localized(entry, "GenericName")
+            comment = localized(entry, "Comment") or generic
+
+            apps.append(App(
+                id=fn,
+                path=path,
+                name=name,
+                comment=comment,
+                exec=exec_line,
+                icon=entry.get("Icon", "").strip(),
+                terminal=truthy(entry.get("Terminal")),
+                haystack=" ".join((name, generic, comment, binary, fn[:-8])).lower(),
+            ))
+
+    apps.sort(key=lambda a: (a.name.lower(), a.id))
+    return apps
+
+
+# --------------------------------------------------------------------------
+# icon lookup
+# --------------------------------------------------------------------------
+
+def icon_roots() -> list:
+    roots = [
+        Path.home() / ".local/share/icons",
+        Path.home() / ".icons",
+        Path("/usr/share/icons"),
+        Path("/usr/share/pixmaps"),
+        Path("/var/lib/flatpak/exports/share/icons"),
+        Path.home() / ".local/share/flatpak/exports/share/icons",
+    ]
+    return [r for r in roots if r.is_dir()]
+
+
+def current_icon_theme() -> str:
+    for p in (Path.home() / ".config/gtk-4.0/settings.ini",
+              Path.home() / ".config/gtk-3.0/settings.ini"):
+        try:
+            for line in p.read_text().splitlines():
+                if line.strip().startswith("gtk-icon-theme-name"):
+                    return line.split("=", 1)[1].strip()
+        except OSError:
+            pass
+    try:
+        r = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "icon-theme"],
+                           capture_output=True, text=True, timeout=1)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip().strip("'\"")
+    except Exception:
+        pass
+    return "hicolor"
+
+
+def icon_index_path() -> Path:
+    return cache_dir() / "icons.json"
+
+
+def build_icon_index(force: bool = False) -> dict:
+    cache = icon_index_path()
+    if not force:
+        try:
+            data = json.loads(cache.read_text())
+            if data.get("version") == CACHE_VERSION and time.time() - cache.stat().st_mtime < 30 * 86400:
+                return data["map"]
+        except Exception:
+            pass
+
+    theme = current_icon_theme()
+    index = {}
+
+    def score_for(path: str, ext: str, rel: str) -> int:
+        top = rel.split(os.sep)[0] if os.sep in rel else ""
+        if top == theme:
+            rank = 3
+        elif top == "hicolor":
+            rank = 2
+        elif top:
+            rank = 1
+        else:
+            rank = 0
+        score = rank * 10000
+        if ext == ".svg":
+            score += 600
+        else:
+            m = re.search(r"(\d+)x\1", rel)
+            score += min(int(m.group(1)), 256) if m else 0
+            if ext == ".xpm":
+                score -= 100
+        return score
+
+    for root in icon_roots():
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for fn in filenames:
+                stem, ext = os.path.splitext(fn)
+                ext = ext.lower()
+                if ext not in (".png", ".svg", ".xpm"):
+                    continue
+                full = os.path.join(dirpath, fn)
+                rel = os.path.relpath(full, root)
+                sc = score_for(full, ext, rel)
+                prev = index.get(stem)
+                if prev is None or sc > prev[0]:
+                    index[stem] = (sc, full)
+
+    flat = {k: v[1] for k, v in index.items()}
+    try:
+        cache.write_text(json.dumps({"version": CACHE_VERSION, "map": flat}))
+    except Exception:
+        pass
+    return flat
+
+
+def resolve_icons(apps: list, index: dict) -> None:
+    for app in apps:
+        name = app.icon
+        if not name:
+            continue
+        if name.startswith("/"):
+            if os.path.isfile(name):
+                app.icon_path = name
+            continue
+        if name.lower().endswith((".png", ".svg", ".xpm")):
+            direct = os.path.join("/usr/share/pixmaps", name)
+            if os.path.isfile(direct):
+                app.icon_path = direct
+                continue
+            name = name.rsplit(".", 1)[0]
+        app.icon_path = index.get(name, "")
+
+
+def resolve_folder_icon(index: dict) -> str:
+    for name in ("folder", "folder-hidden", "inode-directory",
+                 "default-folder", "folder-symbolic"):
+        path = index.get(name)
+        if path:
+            return path
+    return ""
+
+
+# --------------------------------------------------------------------------
+# chafa rendering (cached)
+# --------------------------------------------------------------------------
+
+def color_mode() -> str:
+    ct = (os.environ.get("COLORTERM") or "").lower()
+    if "truecolor" in ct or "24bit" in ct:
+        return "truecolor"
+    term = (os.environ.get("TERM") or "").lower()
+    if any(t in term for t in ("foot", "kitty", "wezterm", "alacritty", "ghostty")):
+        return "truecolor"      # these are 24-bit even without COLORTERM
+    return "256"
+
+
+def cache_key(path: str, w: int, h: int) -> str:
+    raw = f"{path}|{w}x{h}|{color_mode()}|{CACHE_VERSION}"
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def cache_file(path: str, w: int, h: int) -> Path:
+    return cache_dir() / "icons" / f"{cache_key(path, w, h)}.ansi"
+
+
+def chafa_render(path: str, w: int, h: int):
+    cached = cache_file(path, w, h)
+    try:
+        if cached.exists():
+            text = cached.read_text()
+            if text.strip():
+                return text
+    except OSError:
+        pass
+
+    cmd = [
+        "chafa", "--format", "symbols", "--size", f"{w}x{h}",
+        "--view-size", f"{w}x{h}", "--align", "center", "--animate", "off",
+        "--probe", "off",
+        "--colors", color_mode(), path,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    if r.stdout.count("\n") < 1:
+        return None
+    # chafa toggles the cursor around the image; we own that, so strip it
+    text = r.stdout.replace("\x1b[?25l", "").replace("\x1b[?25h", "").replace("\r", "")
+    try:
+        cached.write_text(text)
+    except OSError:
+        pass
+    return text
+
+
+class IconCache:
+    """Renders icons on a single background worker, with an in-memory layer."""
+
+    def __init__(self):
+        self.mem = {}
+        self.lock = threading.Lock()
+        self.queue = deque()
+        self.cv = threading.Condition()
+        self.version = 0          # bumped whenever a new render lands
+        self.worker = threading.Thread(target=self._run, daemon=True)
+        self.worker.start()
+
+    def _run(self):
+        while True:
+            with self.cv:
+                while not self.queue:
+                    self.cv.wait()
+                path, w, h = self.queue.popleft()
+            self.get(path, w, h)
+
+    def request(self, path: str, w: int, h: int) -> None:
+        if not path:
+            return
+        with self.lock:
+            if (path, w, h) in self.mem:
+                return
+        with self.cv:
+            if (path, w, h) not in self.queue:
+                self.queue.append((path, w, h))
+                self.cv.notify()
+
+    def get(self, path: str, w: int, h: int):
+        key = (path, w, h)
+        with self.lock:
+            if key in self.mem:
+                return self.mem[key]
+        text = chafa_render(path, w, h)
+        with self.lock:
+            self.mem[key] = text
+            self.version += 1
+        return text
+
+    def get_if_cached(self, path: str, w: int, h: int):
+        """Return art only if it's already rendered; never spawns chafa.
+
+        Missing icons are queued for the background worker instead, so a grid
+        of 20 tiles doesn't stall the UI.
+        """
+        if not path:
+            return None
+        key = (path, w, h)
+        with self.lock:
+            if key in self.mem:
+                return self.mem[key]
+        try:
+            text = cache_file(path, w, h).read_text()
+        except OSError:
+            text = None
+        if text and text.strip():
+            with self.lock:
+                self.mem[key] = text
+                self.version += 1
+            return text
+        self.request(path, w, h)
+        return None
+
+
+# --------------------------------------------------------------------------
+# text helpers
+# --------------------------------------------------------------------------
+
+def char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def disp_width(s: str) -> int:
+    return sum(char_width(c) for c in s)
+
+
+def trunc(s: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if disp_width(s) <= width:
+        return s
+    if width == 1:
+        return "…"
+    out, used = [], 0
+    for ch in s:
+        cw = char_width(ch)
+        if used + cw > width - 1:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out) + "…"
+
+
+def pad(s: str, width: int) -> str:
+    return s + " " * max(0, width - disp_width(s))
+
+
+def wrap(s: str, width: int, max_lines: int) -> list:
+    words, lines, cur = s.split(), [], ""
+    for word in words:
+        cand = word if not cur else cur + " " + word
+        if disp_width(cand) <= width:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+            if len(lines) == max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    lines = [trunc(l, width) for l in lines]
+    return lines[:max_lines]
+
+
+def strip_field_codes(exec_line: str) -> str:
+    out = exec_line.replace("%%", "\x00")
+    # @@u %u @@ style blocks: drop the whole block, since the field expands to nothing
+    out = re.sub(r"@@[^@]*%[fFuUdDnNickvm][^@]*@@", " ", out)
+    out = re.sub(r"%[fFuUdDnNickvm]", "", out)
+    return out.replace("\x00", "%").strip()
+
+
+# --------------------------------------------------------------------------
+# launching
+# --------------------------------------------------------------------------
+
+def launch(app: App) -> None:
+    cmd = strip_field_codes(app.exec)
+    if app.terminal:
+        term = os.environ.get("TERMINAL") or "foot"
+        cmd = f"{term} -e sh -c {shlex_quote(cmd)}"
+
+    sock = os.environ.get("SWAYSOCK")
+    if sock and shutil.which("swaymsg"):
+        subprocess.run(["swaymsg", "exec", "--", cmd],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen(["/bin/sh", "-c", cmd], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+
+    hist = load_history()
+    rec = hist.get(app.id, {"n": 0})
+    rec["n"] = rec.get("n", 0) + 1
+    rec["t"] = int(time.time())
+    hist[app.id] = rec
+    save_history(hist)
+
+
+def shlex_quote(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def acquire_instance_lock():
+    """One launcher at a time; a second launch just bows out."""
+    try:
+        handle = open(cache_dir() / "instance.lock", "w")
+    except OSError:
+        return True
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
+# --------------------------------------------------------------------------
+# matching
+# --------------------------------------------------------------------------
+
+def subsequence(needle: str, hay: str) -> bool:
+    it = iter(hay)
+    return all(ch in it for ch in needle)
+
+
+def match_score(query: str, app: App):
+    if not query:
+        return 0
+    name = app.name.lower()
+    if name.startswith(query):
+        return 0
+    if query in name:
+        return 1
+    if query in app.haystack:
+        return 2
+    if subsequence(query, name):
+        return 3
+    if subsequence(query, app.haystack):
+        return 4
+    return None
+
+
+# --------------------------------------------------------------------------
+# UI
+# --------------------------------------------------------------------------
+
+KEYS = {
+    b"\x1b[A": "up", b"\x1b[B": "down",
+    b"\x1bOA": "up", b"\x1bOB": "down",
+    b"\x1b[C": "right", b"\x1b[D": "left",
+    b"\x1b[5~": "pgup", b"\x1b[6~": "pgdn",
+    b"\x1b[H": "home", b"\x1b[F": "end",
+    b"\x1b[1~": "home", b"\x1b[4~": "end",
+    b"\x1b[7~": "home", b"\x1b[8~": "end",
+    b"\x1b[Z": "tab",
+}
+
+
+def term_size():
+    sz = shutil.get_terminal_size(fallback=(100, 30))
+    return sz.columns, sz.lines
+
+
+class Launcher:
+    def __init__(self, apps: list, history: dict, icons: IconCache,
+                 prefs: dict = None, folder_icon: str = ""):
+        self.apps = apps
+        self.history = history
+        self.icons = icons
+        self.prefs = prefs if isinstance(prefs, dict) else {}
+        self.order = list(self.prefs.get("order") or [])   # layout tokens
+        self.sections = dict(self.prefs.get("sections") or {})
+        self.hidden = set(self.prefs.get("hidden") or [])
+        self.query = ""
+        self.sel = 0
+        self.offset = 0
+        mode = self.prefs.get("mode", "list")
+        self.mode = mode if mode in ("list", "grid") else "list"
+        self.folder = False            # inside the "hidden" bucket?
+        self.grabbed = False           # reordering the selected entry?
+        self.drag_backup = None        # order snapshot for esc-cancel
+        self.folder_entry = Folder(icon_path=folder_icon)
+        self.prompt = None             # text buffer while naming a section
+        self.reveal_sid = None         # newly created section to scroll into view
+        self.grid_first_row = 0
+        self.last_version = -1
+        self.entries = []              # display list: sections + apps + folder
+        self.view = list(apps)         # selectable entries (no sections)
+        self.resized = True
+        self.size = (0, 0)
+        self.frame = []
+
+    # -- data ------------------------------------------------------------
+    def default_sort(self, pool: list) -> list:
+        used = [a for a in pool if self.history.get(a.id, {}).get("n", 0) > 0]
+        used.sort(key=lambda a: (-self.history.get(a.id, {}).get("n", 0), a.name.lower()))
+        rest = [a for a in pool if self.history.get(a.id, {}).get("n", 0) <= 0]
+        rest.sort(key=lambda a: a.name.lower())
+        return used + rest
+
+    def ensure_layout(self) -> None:
+        """Normalise the layout: every named section first, then the built-in
+        'miscellaneous' bucket holding everything uncategorised."""
+        if MISC_ID not in self.sections:
+            self.sections[MISC_ID] = MISC_NAME
+
+        if not self.order:
+            self.order = [section_token(MISC_ID)]
+            self.order.extend(a.id for a in self.default_sort(self.apps))
+            return
+
+        named, groups, cur = [], {}, None
+        for token in self.order:
+            sid = section_id(token)
+            if sid:
+                if sid not in groups and sid != MISC_ID:
+                    named.append(sid)
+                groups.setdefault(sid, [])
+                cur = sid
+            else:
+                groups.setdefault(cur or "__lead__", []).append(token)
+
+        self.order = []
+        for sid in named:
+            if sid not in self.sections:
+                continue
+            self.order.append(section_token(sid))
+            self.order.extend(groups.get(sid, []))
+
+        self.order.append(section_token(MISC_ID))
+        self.order.extend(groups.get("__lead__", []))
+        self.order.extend(groups.get(MISC_ID, []))
+
+        # newly installed apps join miscellaneous, alphabetically
+        known = {t for t in self.order if not section_id(t)}
+        self.order.extend(a.id for a in sorted(self.apps, key=lambda a: a.name.lower())
+                          if a.id not in known)
+
+    def pool(self) -> list:
+        if self.folder:
+            return [a for a in self.apps if a.id in self.hidden]
+        return [a for a in self.apps if a.id not in self.hidden]
+
+    def display_label(self, app) -> str:
+        """Row/tile caption, tagging hidden apps that matched a search."""
+        if is_folder(app):
+            return app.label
+        if not self.folder and app.id in self.hidden:
+            return app.name + " · hidden"
+        return app.name
+
+    def build_entries(self) -> list:
+        by_id = {a.id: a for a in self.apps}
+        out = []
+        for token in self.order:
+            sid = section_id(token)
+            if sid:
+                if not self.folder and sid in self.sections:
+                    out.append(Section(sid, self.sections[sid]))
+                continue
+            app = by_id.get(token)
+            if app is None:
+                continue
+            if self.folder:
+                if app.id in self.hidden:
+                    out.append(app)
+            elif app.id not in self.hidden:
+                out.append(app)
+        # an empty "miscellaneous" bucket would just be a lone rule, but while
+        # dragging it stays visible so it can still be a drop target
+        while (not self.grabbed and out and is_section(out[-1])
+               and out[-1].id == MISC_ID):
+            out.pop()
+
+        if not self.folder and self.hidden:
+            self.folder_entry.count = len(self.hidden)
+            out.append(self.folder_entry)
+        return out
+
+    def refresh(self, keep_sel: bool = False):
+        prev = self.current.id if (keep_sel and self.current is not None) else None
+        self.ensure_layout()
+
+        q = self.query.strip().lower()
+        if q:
+            # search reaches into the hidden bucket too; hidden matches are
+            # tagged and lose ties, so visible apps stay in front
+            pool = self.pool() if self.folder else self.apps
+            scored = []
+            for app in pool:
+                sc = match_score(q, app)
+                if sc is not None:
+                    scored.append((sc, 1 if app.id in self.hidden else 0,
+                                   -self.history.get(app.id, {}).get("n", 0), app))
+            scored.sort(key=lambda t: (t[0], t[1], t[2], t[3].name.lower()))
+            self.entries = [t[3] for t in scored]
+        else:
+            self.entries = self.build_entries()
+
+        self.view = [e for e in self.entries if not is_section(e)]
+
+        if prev is not None:
+            for i, entry in enumerate(self.view):
+                if entry.id == prev:
+                    self.sel = i
+                    return
+            self.sel = min(self.sel, max(0, len(self.view) - 1))
+            return
+        self.sel = 0
+        self.offset = 0
+        self.grid_first_row = 0
+
+    @property
+    def current(self):
+        return self.view[self.sel] if self.view else None
+
+    def app_count(self) -> int:
+        """Entries that are real apps (the folder tile always sits last)."""
+        return sum(1 for e in self.view if not is_folder(e))
+
+    def save_layout(self) -> None:
+        self.prefs["order"] = self.order
+        self.prefs["hidden"] = sorted(self.hidden)
+        self.prefs["sections"] = dict(self.sections)
+        save_prefs(self.prefs)
+
+    def create_section(self) -> None:
+        name = (self.prompt or "").strip()
+        self.prompt = None
+        if not name:
+            return
+        used = [int(k[1:]) for k in self.sections
+                if k.startswith("s") and k[1:].isdigit()]
+        sid = f"s{1 + max(used or [0])}"
+        self.sections[sid] = name
+        try:                                    # named sections live on top,
+            at = self.order.index(section_token(MISC_ID))   # misc stays last
+        except ValueError:
+            at = len(self.order)
+        self.order.insert(at, section_token(sid))
+        self.save_layout()
+        self.refresh(keep_sel=True)
+        self.reveal_sid = sid                   # scroll it into view
+
+    # -- drawing ---------------------------------------------------------
+    def emit(self, row: int, col: int, text: str):
+        self.frame.append(f"{ESC}[{row + 1};{col + 1}H{text}")
+
+    def draw(self):
+        W, H = term_size()
+        self.size = (W, H)
+        self.frame = [ESC + "[?2026h", ESC + "[H", ESC + "[2J"]
+
+        if W < 40 or H < 16:
+            self.emit(0, 2, "terminal too small")
+            self.frame.append(ESC + "[?2026l")
+            self.flush()
+            return
+
+        # header: breadcrumb / search box + counter
+        self.emit(0, 1, f"{ACCENT}⌕{RESET}")
+        if self.query:
+            self.emit(0, 3, f"{BOLD}{self.query}{RESET}")
+        elif self.folder:
+            self.emit(0, 3, f"{ACCENT2}▾ hidden{RESET}{DIM} — esc goes back{RESET}")
+        else:
+            self.emit(0, 3, f"{DIM}type to filter…{RESET}")
+        if self.folder:
+            counter = f"{self.app_count()} hidden"
+        else:
+            counter = f"{self.app_count()}/{len(self.apps)}"
+        self.emit(0, max(3, W - disp_width(counter) - 2), f"{DIM}{counter}{RESET}")
+
+        self.emit(1, 0, f"{DIM}{'─' * W}{RESET}")
+
+        if self.mode == "grid":
+            self.draw_grid(W, H)
+        else:
+            self.draw_list(W, H)
+
+        # footer: status on the left, key hints on the right
+        if self.prompt is not None:
+            hints = "⏎ create   esc cancel"
+            hint_x = max(1, W - disp_width(hints) - 1)
+            self.emit(H - 1, hint_x, f"{DIM}{hints}{RESET}")
+            room = max(0, hint_x - 14)
+            self.emit(H - 1, 1, f"{ACCENT}new section:{RESET} "
+                                f"{trunc(self.prompt, room)}{ACCENT}▏{RESET}")
+            self.last_version = self.icons.version
+            self.frame.append(ESC + "[?2026l")
+            self.flush()
+            return
+        if self.grabbed:
+            status = f"{ACCENT2}{BOLD}moving:{RESET} {self.current.name if self.current else ''}"
+            status_w = disp_width("moving: ") + disp_width(
+                self.current.name if self.current else "")
+        elif self.query:
+            status = None
+            status_w = disp_width("filter: ") + disp_width(self.query)
+        elif self.folder:
+            status, status_w = f"{ACCENT2}hidden{RESET}", 6
+        elif W >= 80:
+            status, status_w = f"{DIM}sway-launcher{RESET}", 13
+        else:
+            status, status_w = "", 0      # narrow: give the hints the room
+
+        hints = self.footer_hints(max(10, W - 3 - min(status_w, W // 3)))
+        hint_x = max(1, W - disp_width(hints) - 1)
+        self.emit(H - 1, hint_x, f"{DIM}{hints}{RESET}")
+
+        room = max(0, hint_x - 3)
+        if status is None:
+            self.emit(H - 1, 1, f"{ACCENT}filter:{RESET} "
+                                f"{trunc(self.query, max(0, room - 8))}")
+        elif self.grabbed:
+            name = trunc(self.current.name if self.current else "", max(0, room - 8))
+            self.emit(H - 1, 1, f"{ACCENT2}{BOLD}moving:{RESET} {name}")
+        else:
+            self.emit(H - 1, 1, status)
+
+        self.last_version = self.icons.version
+        self.frame.append(ESC + "[?2026l")
+        self.flush()
+
+    def footer_hints(self, avail: int) -> str:
+        """Context hints, shedding the least important ones when space is tight.
+
+        Each segment carries a drop priority: 0 never drops, higher goes first.
+        """
+        arrows = "←↑↓→" if self.mode == "grid" else "↑↓"
+        if self.grabbed:
+            segs = [(f"{arrows} place", 0), ("⏎ drop", 0), ("esc cancel", 0)]
+        else:
+            on_folder = is_folder(self.current)
+            segs = [(f"{arrows} move", 0)]
+            segs.append(("⏎ open" if on_folder else "⏎ launch", 0))
+            if not on_folder:
+                hidden_now = self.folder or (self.current is not None
+                                             and self.current.id in self.hidden)
+                segs.append(("^x unhide" if hidden_now else "^x hide", 2))
+                segs.append(("^n section", 3))
+                segs.append(("^g reorder", 4))
+            segs.append(("tab list" if self.mode == "grid" else "tab grid", 5))
+            segs.append(("esc back" if self.folder else "esc quit", 1))
+
+        while True:
+            text = "   ".join(s for s, _ in segs)
+            if disp_width(text) <= avail:
+                return text
+            worst = max(p for _, p in segs)
+            if worst == 0:
+                return trunc(text, avail)
+            for i, (_, p) in enumerate(segs):
+                if p == worst:
+                    segs.pop(i)
+                    break
+
+    def draw_list(self, W: int, H: int):
+        list_w = max(22, min(42, W // 3))
+        card_x = list_w + 3
+        card_w = W - card_x - 1
+        body_top = 2
+        body_h = H - 3
+
+        visible = body_h
+        entries = self.entries
+        cur = self.current
+        sel_row = next((i for i, e in enumerate(entries) if e is cur), 0)
+        reveal_row = None
+        if self.reveal_sid:
+            reveal_row = next((i for i, e in enumerate(entries)
+                               if is_section(e) and e.id == self.reveal_sid), None)
+        if reveal_row is not None:
+            if not (self.offset <= reveal_row < self.offset + visible):
+                self.offset = max(0, min(reveal_row, max(0, len(entries) - visible)))
+        elif sel_row < self.offset:
+            self.offset = sel_row
+        elif sel_row >= self.offset + visible:
+            self.offset = sel_row - visible + 1
+        # keep the section header that owns the selection on screen
+        if self.offset > 0 and self.offset == sel_row and is_section(entries[self.offset - 1]):
+            self.offset -= 1
+        self.offset = max(0, min(self.offset, max(0, len(entries) - 1)))
+
+        row_w = list_w - 2
+        for i in range(self.offset, min(len(entries), self.offset + visible)):
+            entry = entries[i]
+            y = body_top + (i - self.offset)
+            if is_section(entry):
+                self.draw_section_line(1, y, row_w, entry.name)
+                continue
+            selected = entry is cur
+            name = self.display_label(entry)
+            marker = ("⇅" if self.grabbed else "▸") if selected else " "
+            label = pad(trunc(f" {marker} {name}", row_w), row_w)
+            if selected and self.grabbed:
+                self.emit(y, 1, f"{SEL_BG}{ACCENT2}{BOLD}{label}{RESET}")
+            elif selected:
+                self.emit(y, 1, f"{REV}{BOLD}{label}{RESET}")
+            else:
+                self.emit(y, 1, label)
+
+        # scrollbar
+        if len(entries) > visible:
+            track_x = list_w - 1
+            thumb_h = max(1, int(visible * visible / len(entries)))
+            thumb_pos = int(self.offset * (visible - thumb_h) / max(1, len(entries) - visible))
+            for i in range(visible):
+                ch = "█" if thumb_pos <= i < thumb_pos + thumb_h else "│"
+                col = ACCENT if ch == "█" else DIM
+                self.emit(body_top + i, track_x, f"{col}{ch}{RESET}")
+
+        if not self.view:
+            self.emit(body_top + 1, 2, f"{DIM}no matches{RESET}")
+
+        if card_w >= 24:
+            self.draw_card(card_x, body_top, card_w, body_h)
+
+    def grid_layout(self):
+        W, H = self.size if self.size[1] > 10 else term_size()
+        body_h = H - 3
+        icon_h = 5 if body_h >= 24 else 4
+        inner_w = 2 * icon_h          # square icon in ~2:1 character cells
+        bw = inner_w + 2              # tile border box
+        tile_w = bw + 2               # plus gutter
+
+        # left tile panel, right detail card; drop the card when it would be cramped
+        target = max(30, min(W - 34, int(W * 0.58)))
+        cols = max(1, target // tile_w)
+        grid_w = 1 + cols * tile_w
+        card_x = grid_w + 2
+        card_w = W - card_x - 1
+        left = 1
+        if card_w < 28:               # not enough room: full-width grid, no card
+            grid_w, card_x, card_w = W - 1, 0, 0
+            cols = max(1, (W - 2) // tile_w)
+            left = 1 + max(0, (W - 1 - cols * tile_w) // 2)
+
+        rows = max(1, body_h // (icon_h + 3))
+        return cols, rows, icon_h, bw, tile_w, left, card_x, card_w, body_h
+
+    def grid_rows(self) -> list:
+        """Split the display list into drawable rows: ('section', Section)
+        or ('tiles', [entries]) holding up to one full tile row."""
+        cols = self.grid_layout()[0]
+        rows, cur = [], []
+        for entry in self.entries:
+            if is_section(entry):
+                if cur:
+                    rows.append(("tiles", cur))
+                    cur = []
+                rows.append(("section", entry))
+            else:
+                cur.append(entry)
+                if len(cur) == cols:
+                    rows.append(("tiles", cur))
+                    cur = []
+        if cur:
+            rows.append(("tiles", cur))
+        return rows
+
+    def draw_section_line(self, x: int, y: int, w: int, name: str):
+        label = trunc(name, max(1, w - 4))
+        rule = "─" * max(0, w - disp_width(label) - 2)
+        self.emit(y, x, f"{ACCENT2}{BOLD}{label}{RESET} {DIM}{rule}{RESET}")
+
+    def draw_grid(self, W: int, H: int):
+        body_top = 2
+        cols, rows_visible, icon_h, bw, tile_w, left, card_x, card_w, body_h = self.grid_layout()
+        tile_h = icon_h + 3
+
+        rows = self.grid_rows()
+        if not rows:
+            self.emit(body_top + 1, 2, f"{DIM}no matches{RESET}")
+            return
+        heights = [1 if kind == "section" else tile_h for kind, _ in rows]
+
+        cur = self.current
+        cur_row = 0
+        for i, (kind, payload) in enumerate(rows):
+            if kind == "tiles" and any(e is cur for e in payload):
+                cur_row = i
+                break
+
+        reveal_row = None
+        if self.reveal_sid:
+            reveal_row = next((i for i, (kind, payload) in enumerate(rows)
+                               if kind == "section" and payload.id == self.reveal_sid),
+                              None)
+        if reveal_row is not None:
+            first = reveal_row
+            while first > 0 and sum(heights[first - 1:reveal_row + 1]) <= body_h:
+                first -= 1
+        else:
+            first = max(0, min(self.grid_first_row, len(rows) - 1))
+            while first < cur_row and sum(heights[first:cur_row + 1]) > body_h:
+                first += 1
+            while first > cur_row:
+                first -= 1
+        # keep the section header that owns the selection on screen
+        if (first > 0 and rows[first - 1][0] == "section"
+                and sum(heights[first - 1:cur_row + 1]) <= body_h):
+            first -= 1
+        self.grid_first_row = first
+
+        y = body_top
+        for i in range(first, len(rows)):
+            if y + heights[i] > body_top + body_h:
+                break
+            kind, payload = rows[i]
+            if kind == "section":
+                self.draw_section_line(left, y, cols * tile_w - 2, payload.name)
+            else:
+                for c, entry in enumerate(payload):
+                    self.draw_tile(left + c * tile_w, y, bw, icon_h,
+                                   entry, entry is cur)
+            y += heights[i]
+
+        if card_w >= 28:
+            self.draw_card(card_x, body_top, card_w, body_h)
+
+    def draw_tile(self, x: int, y: int, bw: int, icon_h: int, app, selected: bool):
+        if selected:
+            corner = ("┏", "┓", "┗", "┛", "━", "┃")
+            edge = ACCENT2 if self.grabbed else ACCENT
+        else:
+            corner = ("╭", "╮", "╰", "╯", "─", "│")
+            edge = DIM
+        tl, tr, bl, br, hz, vt = corner
+        self.emit(y, x, f"{edge}{tl}{hz * (bw - 2)}{tr}{RESET}")
+        for i in range(1, icon_h + 1):
+            self.emit(y + i, x, f"{edge}{vt}{RESET}")
+            self.emit(y + i, x + bw - 1, f"{edge}{vt}{RESET}")
+        self.emit(y + icon_h + 1, x, f"{edge}{bl}{hz * (bw - 2)}{br}{RESET}")
+
+        inner_w = bw - 2
+        art = self.icons.get_if_cached(app.icon_path, inner_w, icon_h)
+        if art is None and selected and app.icon_path:
+            art = self.icons.get(app.icon_path, inner_w, icon_h)
+
+        if art:
+            for i, line in enumerate(art.splitlines()[:icon_h]):
+                self.emit(y + 1 + i, x + 1, line)
+        else:
+            glyph = "🗀" if is_folder(app) else (
+                "".join(w[0] for w in app.name.split()[:2]).upper() or "?")
+            self.emit(y + 1 + icon_h // 2,
+                      x + 1 + max(0, (inner_w - disp_width(glyph)) // 2),
+                      f"{ACCENT2}{BOLD}{glyph}{RESET}")
+
+        label = self.display_label(app)
+        if selected and self.grabbed:
+            label = f"⇅ {label}"
+        name = trunc(label, bw - 2)
+        if selected and self.grabbed:
+            style = f"{BOLD}{ACCENT2}"
+        elif selected:
+            style = f"{BOLD}{ACCENT}"
+        elif is_folder(app):
+            style = ACCENT2
+        else:
+            style = DIM
+        self.emit(y + icon_h + 2, x + max(0, (bw - disp_width(name)) // 2),
+                  f"{style}{name}{RESET}")
+
+    def flush(self):
+        sys.stdout.buffer.write("".join(self.frame).encode())
+        sys.stdout.buffer.flush()
+
+    def draw_card(self, x: int, y: int, w: int, h: int):
+        app = self.current
+        inner_w = w - 4
+
+        if app is None:
+            title = "  "
+        elif is_folder(app):
+            title = trunc(app.label, max(4, w - 8))
+        else:
+            title = trunc(app.name, max(4, w - 8))
+        fill = "─" * max(0, w - disp_width(title) - 5)
+        self.emit(y, x, f"{ACCENT}╭─{RESET} {BOLD}{title}{RESET} {ACCENT}{fill}╮{RESET}")
+        for i in range(1, h - 1):
+            self.emit(y + i, x, f"{ACCENT}│{RESET}")
+            self.emit(y + i, x + w - 1, f"{ACCENT}│{RESET}")
+        self.emit(y + h - 1, x, f"{ACCENT}╰{'─' * (w - 2)}╯{RESET}")
+
+        if app is None:
+            return
+
+        icon_h = max(3, h - 8)
+        icon_w = max(6, inner_w)
+        art = None
+        if app.icon_path:
+            art = self.icons.get(app.icon_path, icon_w, icon_h)
+            self.icons.request(app.icon_path, icon_w, icon_h)
+        if art:
+            lines = art.splitlines()[:icon_h]
+            for i, line in enumerate(lines):
+                self.emit(y + 1 + i, x + 2, line)
+        else:
+            self.draw_fallback_icon(x + 2, y + 1, icon_w, icon_h, app)
+
+        text_y = y + 1 + icon_h + 1
+        if text_y + 3 >= y + h:
+            text_y = y + h - 4
+        headline = app.label if is_folder(app) else app.name
+        self.emit(text_y, x + 2, f"{BOLD}{ACCENT}{trunc(headline, inner_w)}{RESET}")
+
+        sub = app.subtitle
+        if sub:
+            lines = wrap(sub, inner_w, 2)
+            for i, line in enumerate(lines):
+                self.emit(text_y + 1 + i, x + 2, f"{DIM}{line}{RESET}")
+
+        if is_folder(app):
+            meta = "⏎ open   ^x unhide inside"
+        else:
+            meta = "▸ " + strip_field_codes(app.exec)
+            if app.terminal:
+                meta = "[terminal] " + meta
+            if app.id in self.hidden:
+                meta = "[hidden] " + meta
+        self.emit(y + h - 2, x + 2, f"{DIM}{trunc(meta, inner_w)}{RESET}")
+
+    def draw_fallback_icon(self, x: int, y: int, w: int, h: int, app):
+        if is_folder(app):
+            initials = "🗀"
+        else:
+            initials = "".join(word[0] for word in app.name.split()[:2]).upper() or "?"
+        mid = y + h // 2
+        bw = min(w, max(12, disp_width(initials) + 8))
+        bh = min(h, 5)
+        top = mid - bh // 2
+        left = x + (w - bw) // 2
+        if bh < 3:
+            self.emit(mid, left, f"{ACCENT2}{BOLD}{initials}{RESET}")
+            return
+        self.emit(top, left, f"{ACCENT2}╭{'─' * (bw - 2)}╮{RESET}")
+        for i in range(1, bh - 1):
+            self.emit(top + i, left, f"{ACCENT2}│{RESET}")
+            self.emit(top + i, left + bw - 1, f"{ACCENT2}│{RESET}")
+        self.emit(top + bh - 1, left, f"{ACCENT2}╰{'─' * (bw - 2)}╯{RESET}")
+        self.emit(top + bh // 2, left + (bw - disp_width(initials)) // 2,
+                  f"{ACCENT2}{BOLD}{initials}{RESET}")
+
+    # -- input -----------------------------------------------------------
+    # -- navigation ------------------------------------------------------
+    def index_of(self, entry, seq: list) -> int:
+        return next((i for i, e in enumerate(seq) if e is entry), 0)
+
+    def grid_cells(self, include_sections: bool = False) -> list:
+        """(entry, y, col) for every drawn cell; section rows have height 1."""
+        tile_h = self.grid_layout()[2] + 3
+        cells, y = [], 0
+        for kind, payload in self.grid_rows():
+            if kind == "section":
+                if include_sections:
+                    cells.append((payload, y, 0))
+                y += 1
+            else:
+                for c, entry in enumerate(payload):
+                    cells.append((entry, y, c))
+                y += tile_h
+        return cells
+
+    def nav_index(self, kind: str) -> int:
+        """Index into self.view for a movement key (section headers skipped)."""
+        n = len(self.view)
+        if not n:
+            return 0
+        if self.mode == "list":
+            if kind == "home":
+                return 0
+            if kind == "end":
+                return n - 1
+            page = max(1, self.size[1] - 5)
+            step = {"up": -1, "down": 1, "pgup": -page, "pgdn": page}.get(kind, 0)
+            return max(0, min(n - 1, self.sel + step))
+
+        cur = self.current
+        cells = self.grid_cells()
+        pos = next(((y, c) for (e, y, c) in cells if e is cur), None)
+        if pos is None:
+            return self.sel
+        cy, cc = pos
+        if kind == "left":
+            return max(0, self.sel - 1)
+        if kind == "right":
+            return min(n - 1, self.sel + 1)
+        if kind == "home":
+            return 0
+        if kind == "end":
+            return n - 1
+
+        page = self.grid_layout()[-1]
+        if kind in ("up", "pgup"):
+            cands = [c for c in cells if c[1] < cy]
+            if not cands:
+                return self.sel
+            ty = (max(c[1] for c in cands) if kind == "up"
+                  else min((c[1] for c in cands), key=lambda v: abs(v - (cy - page))))
+        else:
+            cands = [c for c in cells if c[1] > cy]
+            if not cands:
+                return self.sel
+            ty = (min(c[1] for c in cands) if kind == "down"
+                  else min((c[1] for c in cands), key=lambda v: abs(v - (cy + page))))
+        row = [(e, c) for (e, y, c) in cands if y == ty]
+        pick = min(row, key=lambda t: abs(t[1] - cc))[0]
+        return self.index_of(pick, self.view)
+
+    def drag_target(self, kind: str):
+        """Entry the grabbed app should land next to; sections are legal."""
+        if not self.entries:
+            return None
+        if kind in ("home", "end"):
+            if not self.view:
+                return None
+            return self.view[0] if kind == "home" else self.view[-1]
+        if kind in ("left", "right"):
+            if not self.view:
+                return None
+            i = max(0, min(len(self.view) - 1,
+                           self.sel + (1 if kind == "right" else -1)))
+            return self.view[i]
+        if self.mode == "list":
+            pos = self.index_of(self.current, self.entries)
+            page = max(1, self.size[1] - 5)
+            step = {"up": -1, "down": 1, "pgup": -page, "pgdn": page}.get(kind)
+            if step is None:
+                return None
+            return self.entries[max(0, min(len(self.entries) - 1, pos + step))]
+
+        cells = self.grid_cells(include_sections=True)
+        pos = next(((y, c) for (e, y, c) in cells if e is self.current), None)
+        if pos is None:
+            return None
+        cy, cc = pos
+        page = self.grid_layout()[-1]
+        if kind in ("up", "pgup"):
+            cands = [c for c in cells if c[1] < cy]
+            if not cands:
+                return None
+            ty = (max(c[1] for c in cands) if kind == "up"
+                  else min((c[1] for c in cands), key=lambda v: abs(v - (cy - page))))
+        elif kind in ("down", "pgdn"):
+            cands = [c for c in cells if c[1] > cy]
+            if not cands:
+                return None
+            ty = (min(c[1] for c in cands) if kind == "down"
+                  else min((c[1] for c in cands), key=lambda v: abs(v - (cy + page))))
+        else:
+            return None
+        row = [(e, c) for (e, y, c) in cands if y == ty]
+        return min(row, key=lambda t: abs(t[1] - cc))[0]
+
+    def move(self, kind: str):
+        if not self.view:
+            return
+        if self.grabbed:
+            self.drag(kind)
+            return
+        self.sel = self.nav_index(kind)
+
+    def drag(self, kind: str):
+        """Move the grabbed app, shifting neighbours; a section header as the
+        target means 'first member' (down) or 'end of previous' (up)."""
+        cur = self.current
+        if cur is None or is_folder(cur) or cur.id not in self.order:
+            return
+        target = self.drag_target(kind)
+        if target is None or target is cur or is_folder(target):
+            return
+
+        forward = (self.index_of(target, self.entries) >
+                   self.index_of(cur, self.entries))
+        self.order.remove(cur.id)
+        if is_section(target):
+            hi = self.order.index(section_token(target.id))
+            self.order.insert(hi + (1 if forward else 0), cur.id)
+        elif target.id in self.order:
+            ti = self.order.index(target.id)
+            self.order.insert(ti + (1 if forward else 0), cur.id)
+        else:
+            self.order.append(cur.id)
+        self.refresh(keep_sel=True)
+
+    def toggle_hidden(self):
+        app = self.current
+        if app is None or is_folder(app):
+            return
+        if app.id in self.hidden:
+            self.hidden.discard(app.id)
+        else:
+            self.hidden.add(app.id)           # layout keeps its old slot
+        self.save_layout()
+
+        was_sel = self.sel
+        if self.folder and not self.hidden:
+            self.folder = False              # emptied the bucket: pop back out
+            self.query = ""
+            self.refresh()
+        else:
+            self.refresh()
+            self.sel = min(was_sel, max(0, len(self.view) - 1))
+
+    def enter_folder(self):
+        self.folder = True
+        self.query = ""
+        self.refresh()
+
+    def leave_folder(self):
+        self.folder = False
+        self.query = ""
+        self.refresh()
+
+    def grab(self):
+        app = self.current
+        if app is None or is_folder(app):
+            return
+        self.drag_backup = list(self.order)
+        self.grabbed = True
+        self.refresh(keep_sel=True)     # reveals an empty "miscellaneous" target
+
+    def drop(self, commit: bool):
+        if commit:
+            self.save_layout()
+        elif self.drag_backup is not None:
+            self.order = self.drag_backup
+        self.grabbed = False
+        self.drag_backup = None
+        self.refresh(keep_sel=True)
+
+    def handle_key(self, key: str, text: str) -> bool:
+        """Return False to quit."""
+        if key == "quit":
+            return False
+
+        if self.prompt is not None:      # naming a new section
+            if key == "text":
+                self.prompt += text
+            elif key == "backspace":
+                self.prompt = self.prompt[:-1]
+            elif key in ("ctrl-u", "ctrl-w"):
+                self.prompt = ""
+            elif key == "enter":
+                self.create_section()
+            elif key == "esc":
+                self.prompt = None
+            return True
+
+        self.reveal_sid = None
+        if key in ("up", "down", "left", "right", "pgup", "pgdn", "home", "end"):
+            self.move(key)
+        elif key == "enter":
+            if self.grabbed:
+                self.drop(commit=True)
+            elif is_folder(self.current):
+                self.enter_folder()
+            elif self.current:
+                self.restore_term()
+                launch(self.current)
+                return False
+        elif key == "esc":
+            if self.grabbed:
+                self.drop(commit=False)
+            elif self.query:
+                self.query = ""
+                self.refresh()
+            elif self.folder:
+                self.leave_folder()
+            else:
+                return False
+
+        # everything below is inert while dragging, so a stray key can't
+        # change the filter or the view out from under the moving tile
+        elif self.grabbed:
+            return True
+
+        elif key == "tab":
+            self.mode = "grid" if self.mode == "list" else "list"
+            self.offset = 0
+            self.grid_first_row = 0
+            self.prefs["mode"] = self.mode
+            save_prefs(self.prefs)
+        elif key == "ctrl-x":
+            self.toggle_hidden()
+        elif key == "ctrl-g":
+            self.grab()
+        elif key == "ctrl-n":
+            self.prompt = ""
+        elif key == "backspace":
+            if self.query:
+                self.query = self.query[:-1]
+                self.refresh()
+        elif key == "ctrl-w":
+            self.query = " ".join(self.query.split(" ")[:-1])
+            self.refresh()
+        elif key == "ctrl-u":
+            self.query = ""
+            self.refresh()
+        elif key == "text":
+            self.query += text
+            self.refresh()
+        return True
+
+    # -- terminal --------------------------------------------------------
+    def restore_term(self):
+        if self.saved_attrs is not None:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved_attrs)
+            except Exception:
+                pass
+            self.saved_attrs = None
+        try:
+            sys.stdout.buffer.write((ESC + "[?25h" + ESC + "[?1049l").encode())
+            sys.stdout.buffer.flush()
+        except Exception:
+            pass
+
+    def on_resize(self, *_):
+        self.resized = True
+
+    def run(self) -> int:
+        self.fd = sys.stdin.fileno()
+        self.saved_attrs = termios.tcgetattr(self.fd)
+
+        signal.signal(signal.SIGWINCH, self.on_resize)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+
+        tty.setraw(self.fd)
+        sys.stdout.buffer.write((ESC + "[?1049h" + ESC + "[?25l").encode())
+        sys.stdout.buffer.flush()
+
+        try:
+            self.refresh()
+            self.draw()
+            while True:
+                if self.resized:
+                    self.resized = False
+                    self.draw()
+                try:
+                    ready, _, _ = select.select([self.fd], [], [], 0.25)
+                except InterruptedError:
+                    continue
+                if not ready:
+                    if self.icons.version != self.last_version:
+                        self.draw()
+                    continue
+                data = os.read(self.fd, 1024)
+                if not data:
+                    break
+                if not self.handle_data(data):
+                    break
+                self.draw()
+        finally:
+            self.restore_term()
+        return 0
+
+    def handle_data(self, data: bytes) -> bool:
+        i = 0
+        while i < len(data):
+            chunk = data[i:]
+            matched = False
+            for seq, name in KEYS.items():
+                if chunk.startswith(seq):
+                    i += len(seq)
+                    matched = True
+                    if not self.handle_key(name, ""):
+                        return False
+                    break
+            if matched:
+                continue
+
+            b = data[i]
+            if b == 0x1B:
+                # bare escape: ESC alone, or a sequence we don't handle
+                if len(chunk) == 1:
+                    i += 1
+                    if not self.handle_key("esc", ""):
+                        return False
+                    continue
+                if chunk[1:2] == b"[":
+                    j = 2
+                    while j < len(chunk) and not (0x40 <= chunk[j] <= 0x7E):
+                        j += 1
+                    i += j + 1
+                    continue
+                if chunk[1:2] == b"O":
+                    i += 3
+                    continue
+                i += 2      # Alt+key: ignore
+                continue
+            if b in (0x03, 0x04):      # Ctrl-C / Ctrl-D
+                return False
+            if b in (0x0A, 0x0D):      # Enter
+                i += 1
+                if not self.handle_key("enter", ""):
+                    return False
+                continue
+            if b == 0x09:              # Tab
+                i += 1
+                if not self.handle_key("tab", ""):
+                    return False
+                continue
+            if b in (0x7F, 0x08):      # Backspace
+                i += 1
+                if not self.handle_key("backspace", ""):
+                    return False
+                continue
+            if b == 0x17:              # Ctrl-W
+                i += 1
+                self.handle_key("ctrl-w", "")
+                continue
+            if b == 0x15:              # Ctrl-U
+                i += 1
+                self.handle_key("ctrl-u", "")
+                continue
+            if b == 0x18:              # Ctrl-X
+                i += 1
+                self.handle_key("ctrl-x", "")
+                continue
+            if b == 0x07:              # Ctrl-G
+                i += 1
+                self.handle_key("ctrl-g", "")
+                continue
+            if b == 0x0E:              # Ctrl-N
+                i += 1
+                self.handle_key("ctrl-n", "")
+                continue
+            if b < 0x20:
+                i += 1
+                continue
+
+            # UTF-8 text
+            need = 1
+            if b & 0xE0 == 0xC0:
+                need = 2
+            elif b & 0xF0 == 0xE0:
+                need = 3
+            elif b & 0xF8 == 0xF0:
+                need = 4
+            piece = data[i:i + need]
+            try:
+                ch = piece.decode("utf-8")
+            except UnicodeDecodeError:
+                i += 1
+                continue
+            i += need
+            if not self.handle_key("text", ch):
+                return False
+        return True
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def main(argv: list) -> int:
+    if "--version" in argv:
+        print(f"sway-launcher {VERSION}")
+        return 0
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        print("\nOptions: --dump (list apps, no UI), --grid / --list (start view),")
+        print("         --rebuild-icons, --version")
+        return 0
+
+    apps = load_apps()
+    index = build_icon_index("--rebuild-icons" in argv)
+    resolve_icons(apps, index)
+
+    if "--dump" in argv or not sys.stdout.isatty():
+        for app in apps:
+            icon = app.icon_path or "-"
+            print(f"{app.name}\t{icon}\t{app.exec}")
+        return 0
+
+    if not shutil.which("chafa"):
+        print("sway-launcher: chafa is required (apt install chafa)", file=sys.stderr)
+        return 1
+
+    apply_theme()
+    instance = acquire_instance_lock()
+    if instance is None:
+        # already open somewhere: raise that window instead of a second copy
+        subprocess.run(["swaymsg", "-q", "[app_id=sway-launcher-tui] focus"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+
+    history = load_history()
+    prefs = load_prefs()
+    if "--grid" in argv:
+        prefs["mode"] = "grid"
+    elif "--list" in argv:
+        prefs["mode"] = "list"
+    launcher = Launcher(apps, history, IconCache(), prefs,
+                        resolve_folder_icon(index))
+    try:
+        return launcher.run()
+    except KeyboardInterrupt:
+        launcher.restore_term()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

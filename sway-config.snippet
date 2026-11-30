@@ -1,0 +1,8 @@
+# --- sway-tui-launcher ---
+# Floating, centered "spotlight"-style terminal window.
+for_window [app_id="^sway-launcher-tui$"] floating enable, resize set 62 ppt 68 ppt, move position center
+
+# Focus the launcher if already open, otherwise start it in a new terminal.
+# Requires $term to support "-a <app_id>" (foot does; see INSTALL_PROMPT.md for others).
+bindsym $mod+d exec swaymsg -q '[app_id=sway-launcher-tui] focus' || $term -a sway-launcher-tui -e ~/.local/bin/sway-launcher
+# --- end sway-tui-launcher ---

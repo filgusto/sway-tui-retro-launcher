@@ -4,6 +4,8 @@ A terminal app launcher for Sway. Lists `.desktop` apps, shows icons rasterized
 into unicode blocks via [chafa](https://hpjansson.com/chafa/), launches detached.
 Single-file Python 3, standard library only.
 
+![sway-tui-launcher screenshot](docs/screenshot.png)
+
 Features: list/grid view (Tab), type-to-filter, user sections (Ctrl-N),
 hide apps (Ctrl-X), reorder (Ctrl-G), single instance (re-focuses if open).
 
